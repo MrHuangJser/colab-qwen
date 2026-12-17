@@ -1,0 +1,12 @@
+.state/
+.DS_Store
+config.env
+.env
+*.log
+*.pid
+*.sock
+*.bak
+gcs-sa.json
+rclone.conf
+Colab-Qwen4-win/
+__pycache__/
