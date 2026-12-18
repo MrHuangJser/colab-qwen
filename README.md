@@ -53,7 +53,23 @@
   - Model：`qwen4-35b-a3b`
   - 启用 `VLLM_API_KEY` 时，请配置 `ANTHROPIC_AUTH_TOKEN="<VLLM_API_KEY>"`（发送 `Authorization: Bearer` 鉴权头）。
 
-> **安全建议**：若在 `config.env` 中开启 `ENABLE_CLOUDFLARED="1"` 暴露公网临时地址，强烈建议同时配置强随机 `VLLM_API_KEY`。
+> **安全建议**：若在 `config.env` 中开启 `ENABLE_CLOUDFLARED="1"` 暴露公网地址，强烈建议同时配置强随机 `VLLM_API_KEY`。
+
+## 固定自定义公网域名（Cloudflare Named Tunnel）
+
+若你的域名已托管在 Cloudflare，可免费绑定永久固定域名（例如 `https://qwen4.yourdomain.com`），每次 Colab 重启后地址永不变更且无随机域名 DNS 延迟：
+
+1. 登录 [Cloudflare Zero Trust Dashboard](https://one.dash.cloudflare.com/) → **Networks → Tunnels** → **Create a tunnel** → 选择 **Cloudflared**，命名如 `colab-qwen4`。
+2. 在 **Install and run a connector** 步骤，复制命令中 `--token` 后面的长字符串（`eyJ...`）。
+3. 切到 **Public Hostname** 标签 → **Add a public hostname**：
+   - Subdomain / Domain：例如 `qwen4` + `yourdomain.com`
+   - Service Type：`HTTP`，URL：`127.0.0.1:8000`
+4. 将以下两行填入本地 `config.env`（已加入 `.gitignore`，远端通过环境变量 `TUNNEL_TOKEN` 启动，不暴露在 `ps` 中）：
+   ```bash
+   ENABLE_CLOUDFLARED="1"
+   CLOUDFLARE_TUNNEL_TOKEN="eyJ..."
+   CLOUDFLARE_PUBLIC_URL="https://qwen4.yourdomain.com"
+   ```
 
 ## Google Drive 持久化与免重下机制
 

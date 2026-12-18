@@ -19,6 +19,8 @@ REMOTE_PORT="${REMOTE_PORT:-8000}"
 VLLM_EXTRA_ARGS="${VLLM_EXTRA_ARGS:-}"
 VLLM_API_KEY="${VLLM_API_KEY:-}"
 ENABLE_CLOUDFLARED="${ENABLE_CLOUDFLARED:-1}"
+CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+CLOUDFLARE_PUBLIC_URL="${CLOUDFLARE_PUBLIC_URL%/}"
 PERSIST_BACKEND="${PERSIST_BACKEND:-gdrive-mount}"
 AUTO_SNAPSHOT_ON_FIRST_RUN="${AUTO_SNAPSHOT_ON_FIRST_RUN:-1}"
 GCS_BUCKET="${GCS_BUCKET:-}"
@@ -33,6 +35,9 @@ LOG_FILE="/tmp/vllm.log"
 PID_FILE="/tmp/vllm.pid"
 NEEDS_SNAPSHOT=0
 
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
+export DEBIAN_FRONTEND=noninteractive
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export PATH="${CUDA_HOME}/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
 export HF_XET_HIGH_PERFORMANCE=1
@@ -55,8 +60,35 @@ ensure_cloudflared() {
     curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared
     chmod +x /usr/local/bin/cloudflared
   fi
-  # Reuse existing running quick tunnel if present (preserves current public URL across vLLM restarts)
-  if pgrep -x cloudflared >/dev/null 2>&1 && [[ -f /tmp/cloudflared.log ]]; then
+
+  # Mode A: Cloudflare Named Tunnel (fixed custom domain via TUNNEL_TOKEN env var, hidden from ps)
+  if [[ -n "${CLOUDFLARE_TUNNEL_TOKEN}" ]]; then
+    if pgrep -x cloudflared >/dev/null 2>&1 && [[ "$(cat /tmp/cloudflared.mode 2>/dev/null || true)" == "named" ]]; then
+      log "Cloudflare Named Tunnel already running (${CLOUDFLARE_PUBLIC_URL:-configured custom domain})."
+      return 0
+    fi
+    pkill -x cloudflared 2>/dev/null || true
+    sleep 1
+    rm -f /tmp/cloudflared.log
+    TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN}" \
+      nohup cloudflared tunnel --no-autoupdate --protocol http2 --logfile /tmp/cloudflared.log run >/dev/null 2>&1 </dev/null &
+    sleep 5
+    if pgrep -x cloudflared >/dev/null 2>&1; then
+      echo "named" > /tmp/cloudflared.mode
+      if [[ -n "${CLOUDFLARE_PUBLIC_URL}" ]]; then
+        log "Cloudflare Named Tunnel READY: ${CLOUDFLARE_PUBLIC_URL}/v1"
+      else
+        log "Cloudflare Named Tunnel READY (check Cloudflare Zero Trust dashboard for your fixed hostname)."
+      fi
+    else
+      log "WARNING: Cloudflare Named Tunnel exited early! Recent log:"
+      tail -n 15 /tmp/cloudflared.log 2>/dev/null || true
+    fi
+    return 0
+  fi
+
+  # Mode B: Fallback to ephemeral Quick Tunnel (trycloudflare.com)
+  if pgrep -x cloudflared >/dev/null 2>&1 && [[ -f /tmp/cloudflared.log ]] && [[ "$(cat /tmp/cloudflared.mode 2>/dev/null || echo quick)" == "quick" ]]; then
     local existing_url
     existing_url="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)"
     if [[ -n "$existing_url" ]]; then
@@ -70,11 +102,12 @@ ensure_cloudflared() {
     pkill -x cloudflared 2>/dev/null || true
     sleep 1
     rm -f /tmp/cloudflared.log
-    nohup cloudflared tunnel --protocol http2 --url "http://127.0.0.1:${REMOTE_PORT}" --logfile /tmp/cloudflared.log >/dev/null 2>&1 </dev/null &
+    nohup cloudflared tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:${REMOTE_PORT}" --logfile /tmp/cloudflared.log >/dev/null 2>&1 </dev/null &
     sleep 7
     local cf_url
     cf_url="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)"
     if [[ -n "$cf_url" ]]; then
+      echo "quick" > /tmp/cloudflared.mode
       log "Cloudflare public endpoint (attempt ${try}): ${cf_url}"
       for _ in 1 2 3 4; do
         if curl -sf --max-time 6 "${cf_url}/health" >/dev/null 2>&1; then

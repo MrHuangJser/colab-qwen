@@ -38,6 +38,8 @@ REMOTE_PORT="${REMOTE_PORT:-8000}"
 LOCAL_PORT="${LOCAL_PORT:-8000}"
 SSH_KEY_PATH="${SSH_KEY_PATH:-$HOME/.ssh/id_ed25519}"
 ENABLE_CLOUDFLARED="${ENABLE_CLOUDFLARED:-1}"
+CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+CLOUDFLARE_PUBLIC_URL="${CLOUDFLARE_PUBLIC_URL%/}"
 IDLE_TIMEOUT_MIN="${IDLE_TIMEOUT_MIN:-60}"
 MAX_UPTIME_HOURS="${MAX_UPTIME_HOURS:-8}"
 KEEPALIVE_INTERVAL_MIN="${KEEPALIVE_INTERVAL_MIN:-10}"
@@ -357,6 +359,8 @@ REMOTE_PORT=$(printf '%q' "${REMOTE_PORT}")
 VLLM_EXTRA_ARGS=$(printf '%q' "${VLLM_EXTRA_ARGS}")
 VLLM_API_KEY=$(printf '%q' "${VLLM_API_KEY}")
 ENABLE_CLOUDFLARED=$(printf '%q' "${ENABLE_CLOUDFLARED}")
+CLOUDFLARE_TUNNEL_TOKEN=$(printf '%q' "${CLOUDFLARE_TUNNEL_TOKEN}")
+CLOUDFLARE_PUBLIC_URL=$(printf '%q' "${CLOUDFLARE_PUBLIC_URL}")
 PERSIST_BACKEND=$(printf '%q' "${PERSIST_BACKEND}")
 AUTO_SNAPSHOT_ON_FIRST_RUN=$(printf '%q' "${AUTO_SNAPSHOT_ON_FIRST_RUN}")
 GDRIVE_MOUNT_DIR=$(printf '%q' "${GDRIVE_MOUNT_DIR}")
@@ -387,10 +391,10 @@ sync_remote_assets() {
   fi
 
   local b64_tar
-  b64_tar="$(tar -C "${stage_dir}" -czf - . | base64 | tr -d '\n')"
+  b64_tar="$( (cd "${stage_dir}" && COPYFILE_DISABLE=1 tar -czf - *) | base64 | tr -d '\n' )"
   rm -rf "${stage_dir}"
 
-  remote_exec_ssh "echo '${b64_tar}' | base64 -d | tar -xzf - -C /tmp && chmod 600 /tmp/qwen4_remote.env /tmp/gcs-sa.json /tmp/rclone.conf 2>/dev/null || true; chmod 755 /tmp/bootstrap.sh /tmp/snapshot.sh"
+  remote_exec_ssh "echo '${b64_tar}' | base64 -d | tar --no-overwrite-dir -xzf - -C /tmp && chmod 1777 /tmp && chmod 600 /tmp/qwen4_remote.env /tmp/gcs-sa.json /tmp/rclone.conf 2>/dev/null || true; chmod 755 /tmp/bootstrap.sh /tmp/snapshot.sh"
 }
 
 ensure_drive_mounted() {
@@ -792,8 +796,13 @@ cmd_status() {
   if [[ "$(check_remote_session_state)" == "PRESENT" ]]; then
     echo ""
     echo "=== Remote GPU & Public URL ==="
-    remote_exec_ssh \
-      "nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv; CF_URL=\$(grep -Eo 'https://[a-zA-Z0-9-]+\\.trycloudflare\\.com' /tmp/cloudflared.log 2>/dev/null | head -n 1 || true); echo \"Cloudflare URL: \${CF_URL:-disabled/not-ready}\"" 2>/dev/null || true
+    if [[ -n "${CLOUDFLARE_TUNNEL_TOKEN}" && -n "${CLOUDFLARE_PUBLIC_URL}" ]]; then
+      remote_exec_ssh \
+        "nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv; if pgrep -x cloudflared >/dev/null 2>&1; then echo 'Cloudflare URL (Fixed): ${CLOUDFLARE_PUBLIC_URL}'; else echo 'Cloudflare URL (Fixed): NOT RUNNING'; fi" 2>/dev/null || true
+    else
+      remote_exec_ssh \
+        "nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv; CF_URL=\$(grep -Eo 'https://[a-zA-Z0-9-]+\\.trycloudflare\\.com' /tmp/cloudflared.log 2>/dev/null | head -n 1 || true); echo \"Cloudflare URL: \${CF_URL:-disabled/not-ready}\"" 2>/dev/null || true
+    fi
   fi
 }
 
@@ -801,6 +810,11 @@ cmd_url() {
   require_prereqs
   echo "Local OpenAI:     http://127.0.0.1:${LOCAL_PORT}/v1"
   echo "Local Anthropic:  http://127.0.0.1:${LOCAL_PORT}"
+  if [[ -n "${CLOUDFLARE_TUNNEL_TOKEN}" && -n "${CLOUDFLARE_PUBLIC_URL}" ]]; then
+    echo "Public OpenAI:    ${CLOUDFLARE_PUBLIC_URL}/v1 (Fixed Named Tunnel)"
+    echo "Public Anthropic: ${CLOUDFLARE_PUBLIC_URL} (Fixed Named Tunnel)"
+    return 0
+  fi
   if [[ "$(check_remote_session_state)" == "PRESENT" ]]; then
     local cf_url
     cf_url="$(remote_exec_ssh "grep -Eo 'https://[a-zA-Z0-9-]+\\.trycloudflare\\.com' /tmp/cloudflared.log 2>/dev/null | head -n 1 || true" 2>/dev/null || true)"
@@ -992,8 +1006,13 @@ else:
         # Also verify cloudflared stays alive if public tunnel is enabled
         if [[ "${ENABLE_CLOUDFLARED}" == "1" ]]; then
           if ! remote_exec_ssh "pgrep -x cloudflared >/dev/null 2>&1" 2>/dev/null; then
-            log "Detected cloudflared stopped; restarting HTTP/2 quick tunnel..."
-            remote_exec_ssh "nohup cloudflared tunnel --protocol http2 --url http://127.0.0.1:${REMOTE_PORT} --logfile /tmp/cloudflared.log >/dev/null 2>&1 </dev/null &" 2>/dev/null || true
+            if [[ -n "${CLOUDFLARE_TUNNEL_TOKEN}" ]]; then
+              log "Detected Cloudflare Named Tunnel stopped; restarting onto fixed domain..."
+              remote_exec_ssh "bash -c 'source /tmp/qwen4_remote.env && TUNNEL_TOKEN=\"\${CLOUDFLARE_TUNNEL_TOKEN}\" nohup cloudflared tunnel --no-autoupdate --protocol http2 --logfile /tmp/cloudflared.log run >/dev/null 2>&1 </dev/null &'" 2>/dev/null || true
+            else
+              log "Detected cloudflared stopped; restarting HTTP/2 quick tunnel..."
+              remote_exec_ssh "nohup cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:${REMOTE_PORT} --logfile /tmp/cloudflared.log >/dev/null 2>&1 </dev/null &" 2>/dev/null || true
+            fi
           fi
         fi
       fi
