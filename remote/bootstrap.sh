@@ -325,21 +325,24 @@ restore_or_download_model() {
       restored=1
     fi
   elif [[ "$PERSIST_BACKEND" == "gdrive-mount" && -f "${GDRIVE_MOUNT_DIR}/models/${MODEL_DIR_NAME}/.download_complete" ]]; then
-    log "Copying clean symlink-free weights from mounted Drive (${GDRIVE_MOUNT_DIR}/models/${MODEL_DIR_NAME}) -> local SSD (parallel 4x)..."
+    log "Copying clean symlink-free weights from mounted Drive (${GDRIVE_MOUNT_DIR}/models/${MODEL_DIR_NAME}) -> local SSD (parallel 8x)..."
     local src_dir="${GDRIVE_MOUNT_DIR}/models/${MODEL_DIR_NAME}"
-    # Sync directory skeleton & small files first, excluding .download_complete until all shards finish
+    # Sync directory skeleton & small files first, excluding .download_complete and large shards
     rsync -ah --exclude='.download_complete' --exclude='*.safetensors' "${src_dir}/" "${MODEL_DIR}/"
-    # Parallel copy large safetensors shards (much faster than single-stream rsync over Drive FUSE)
+    # Parallel 8x copy large safetensors shards (preserve mtime with cp -pf so rsync never re-copies!)
     find "${src_dir}" -maxdepth 1 -type f -name '*.safetensors' -print0 \
-      | xargs -0 -n 1 -P 4 -I {} bash -c '
+      | xargs -0 -P 8 -I {} bash -c '
           src="$1"; dst_dir="$2"; base="$(basename "$src")"
-          if [[ -f "${dst_dir}/${base}" && "$(stat -c%s "${dst_dir}/${base}")" == "$(stat -c%s "$src")" ]]; then
+          src_sz="$(stat -c%s "$src")"
+          if [[ -f "${dst_dir}/${base}" && "$(stat -c%s "${dst_dir}/${base}")" == "${src_sz}" ]]; then
+            echo "[bootstrap] [skip] ${base} (already complete)"
             exit 0
           fi
-          cp -f "$src" "${dst_dir}/${base}.part" && mv -f "${dst_dir}/${base}.part" "${dst_dir}/${base}"
+          cp -pf "$src" "${dst_dir}/${base}.part" && mv -f "${dst_dir}/${base}.part" "${dst_dir}/${base}"
+          echo "[bootstrap] [done] ${base} ($(( src_sz / 1048576 )) MiB)"
         ' _ {} "${MODEL_DIR}"
-    # Final verification pass (excluding .download_complete)
-    rsync -ah --exclude='.download_complete' "${src_dir}/" "${MODEL_DIR}/"
+    # Final verification pass using --size-only so completed shards are never re-copied due to mtime skew
+    rsync -ah --size-only --exclude='.download_complete' "${src_dir}/" "${MODEL_DIR}/"
     touch "${MODEL_DIR}/.download_complete"
     restored=1
   fi
