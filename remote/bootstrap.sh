@@ -18,7 +18,8 @@ GPU_MEM_UTIL="${GPU_MEM_UTIL:-auto}"
 REMOTE_PORT="${REMOTE_PORT:-8000}"
 VLLM_EXTRA_ARGS="${VLLM_EXTRA_ARGS:-}"
 VLLM_API_KEY="${VLLM_API_KEY:-}"
-ENABLE_CLOUDFLARED="${ENABLE_CLOUDFLARED:-1}"
+ENABLE_CLOUDFLARED="${ENABLE_CLOUDFLARED:-0}"
+ALLOW_UNAUTHENTICATED_TUNNEL="${ALLOW_UNAUTHENTICATED_TUNNEL:-0}"
 CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
 CLOUDFLARE_PUBLIC_URL="${CLOUDFLARE_PUBLIC_URL:-}"
 CLOUDFLARE_PUBLIC_URL="${CLOUDFLARE_PUBLIC_URL%/}"
@@ -56,6 +57,11 @@ log() {
 ensure_cloudflared() {
   if [[ "${ENABLE_CLOUDFLARED}" != "1" ]]; then
     return 0
+  fi
+  if [[ -z "${VLLM_API_KEY}" && "${ALLOW_UNAUTHENTICATED_TUNNEL}" != "1" ]]; then
+    log "ERROR: Refusing to start Cloudflare Tunnel (ENABLE_CLOUDFLARED=1) with empty VLLM_API_KEY."
+    log "       Set a strong VLLM_API_KEY in config.env, or set ALLOW_UNAUTHENTICATED_TUNNEL=1 if protected externally (e.g. Cloudflare Access)."
+    exit 1
   fi
   if ! command -v cloudflared >/dev/null 2>&1; then
     curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared
@@ -350,13 +356,13 @@ restore_or_download_model() {
 
   if [[ "$restored" -eq 0 ]]; then
     log "No cached snapshot found in ${PERSIST_BACKEND}; downloading ${MODEL_ID} via HF Xet (HF_XET_HIGH_PERFORMANCE=1)..."
-    "${VENV_DIR}/bin/python" - <<PY
+    MODEL_ID="${MODEL_ID}" MODEL_DIR="${MODEL_DIR}" "${VENV_DIR}/bin/python" - <<'PY'
 import os, time
 from huggingface_hub import snapshot_download
 t0 = time.time()
 snapshot_download(
-    repo_id="${MODEL_ID}",
-    local_dir="${MODEL_DIR}",
+    repo_id=os.environ["MODEL_ID"],
+    local_dir=os.environ["MODEL_DIR"],
     token=os.environ.get("HF_TOKEN") or None,
 )
 print(f"[bootstrap] Download finished in {time.time() - t0:.1f}s")

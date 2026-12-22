@@ -40,7 +40,8 @@ VLLM_API_KEY="${VLLM_API_KEY:-}"
 REMOTE_PORT="${REMOTE_PORT:-8000}"
 LOCAL_PORT="${LOCAL_PORT:-8000}"
 SSH_KEY_PATH="${SSH_KEY_PATH:-$HOME/.ssh/id_ed25519}"
-ENABLE_CLOUDFLARED="${ENABLE_CLOUDFLARED:-1}"
+ENABLE_CLOUDFLARED="${ENABLE_CLOUDFLARED:-0}"
+ALLOW_UNAUTHENTICATED_TUNNEL="${ALLOW_UNAUTHENTICATED_TUNNEL:-0}"
 CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
 CLOUDFLARE_PUBLIC_URL="${CLOUDFLARE_PUBLIC_URL:-}"
 CLOUDFLARE_PUBLIC_URL="${CLOUDFLARE_PUBLIC_URL%/}"
@@ -81,6 +82,12 @@ log() {
 die() {
   echo "[colabctl] ERROR: $*" >&2
   exit 1
+}
+
+require_tunnel_auth_safety() {
+  if [[ "${ENABLE_CLOUDFLARED:-0}" == "1" && -z "${VLLM_API_KEY:-}" && "${ALLOW_UNAUTHENTICATED_TUNNEL:-0}" != "1" ]]; then
+    die "Refusing to start Cloudflare Tunnel (ENABLE_CLOUDFLARED=1) with empty VLLM_API_KEY. Set VLLM_API_KEY in config.env, or explicitly set ALLOW_UNAUTHENTICATED_TUNNEL=1 if protected externally (e.g. Cloudflare Access)."
+  fi
 }
 
 require_prereqs() {
@@ -349,6 +356,7 @@ REMOTE_PORT=$(printf '%q' "${REMOTE_PORT}")
 VLLM_EXTRA_ARGS=$(printf '%q' "${VLLM_EXTRA_ARGS}")
 VLLM_API_KEY=$(printf '%q' "${VLLM_API_KEY}")
 ENABLE_CLOUDFLARED=$(printf '%q' "${ENABLE_CLOUDFLARED}")
+ALLOW_UNAUTHENTICATED_TUNNEL=$(printf '%q' "${ALLOW_UNAUTHENTICATED_TUNNEL}")
 CLOUDFLARE_TUNNEL_TOKEN=$(printf '%q' "${CLOUDFLARE_TUNNEL_TOKEN}")
 CLOUDFLARE_PUBLIC_URL=$(printf '%q' "${CLOUDFLARE_PUBLIC_URL}")
 PERSIST_BACKEND=$(printf '%q' "${PERSIST_BACKEND}")
@@ -384,7 +392,7 @@ sync_remote_assets() {
   b64_tar="$( (cd "${stage_dir}" && COPYFILE_DISABLE=1 tar -czf - *) | base64 | tr -d '\n' )"
   rm -rf "${stage_dir}"
 
-  remote_exec_ssh "echo '${b64_tar}' | base64 -d | tar --no-overwrite-dir -xzf - -C /tmp && chmod 1777 /tmp && chmod 600 /tmp/qwen4_remote.env /tmp/gcs-sa.json /tmp/rclone.conf 2>/dev/null || true; chmod 755 /tmp/bootstrap.sh /tmp/snapshot.sh"
+  remote_exec_ssh "echo '${b64_tar}' | base64 -d | tar --no-overwrite-dir -xzf - -C /tmp && chmod 600 /tmp/qwen4_remote.env /tmp/gcs-sa.json /tmp/rclone.conf 2>/dev/null || true; chmod 755 /tmp/bootstrap.sh /tmp/snapshot.sh"
 }
 
 is_drive_mounted_remote() {
@@ -862,6 +870,11 @@ cmd_check() {
   echo "PERSIST_BACKEND:      ${PERSIST_BACKEND} (${GDRIVE_MOUNT_DIR})"
   echo "KEEPALIVE / IDLE / MAX: ${KEEPALIVE_INTERVAL_MIN}m / ${IDLE_TIMEOUT_MIN}m / ${MAX_UPTIME_HOURS}h"
   echo "LOCAL_PORT:           127.0.0.1:${LOCAL_PORT} (cloudflared=${ENABLE_CLOUDFLARED})"
+  if [[ "${ENABLE_CLOUDFLARED}" == "1" && -z "${VLLM_API_KEY}" && "${ALLOW_UNAUTHENTICATED_TUNNEL}" != "1" ]]; then
+    echo "Tunnel Auth Safety:   WARNING — ENABLE_CLOUDFLARED=1 with empty VLLM_API_KEY (up/takeover/recover will refuse to start unless VLLM_API_KEY or ALLOW_UNAUTHENTICATED_TUNNEL=1 is set)"
+  else
+    echo "Tunnel Auth Safety:   OK (cloudflared=${ENABLE_CLOUDFLARED}, allow_unauth=${ALLOW_UNAUTHENTICATED_TUNNEL})"
+  fi
   echo ""
   echo "=== 3. Local Prerequisites ==="
   if [[ -f "${SSH_KEY_PATH}" ]]; then
@@ -885,6 +898,7 @@ cmd_check() {
 
 # One-command Web-UI takeover: never calls colab new!
 cmd_takeover() {
+  require_tunnel_auth_safety
   require_prereqs
   local target_endpoint=""
   local enable_watchdog=1
@@ -923,6 +937,7 @@ cmd_takeover() {
 }
 
 cmd_up() {
+  require_tunnel_auth_safety
   require_prereqs
   local wait_mode=0
   local force_new=0
@@ -996,6 +1011,7 @@ cmd_down() {
 
 # P0-2 & P0-3: Strict explicit error propagation + 3-state check + attached ownership safety
 cmd_recover() {
+  require_tunnel_auth_safety
   require_prereqs || return 1
   local ownership
   ownership="$(cat "${OWNERSHIP_FILE}" 2>/dev/null || echo attached)"
@@ -1126,6 +1142,7 @@ cmd_url() {
 
 cmd_logs() {
   local lines="${1:-80}"
+  [[ "${lines}" =~ ^[1-9][0-9]*$ ]] || die "Invalid line count '${lines}': expected a positive integer."
   require_prereqs
   remote_exec_ssh "tail -n ${lines} /tmp/vllm.log"
 }
@@ -1149,6 +1166,7 @@ cmd_ssh() {
 }
 
 cmd_watchdog_start() {
+  require_tunnel_auth_safety
   if pid_alive_with_match "${WATCHDOG_PID_FILE}" "_watchdog-loop"; then
     log "Watchdog already running (PID=$(cat "${WATCHDOG_PID_FILE}"))."
     return 0
@@ -1193,6 +1211,7 @@ run_keepalive_heartbeat() {
 }
 
 cmd_watchdog_loop() {
+  require_tunnel_auth_safety
   log "Watchdog loop started (ep=$(cat "${ENDPOINT_FILE}" 2>/dev/null || echo none), ownership=$(cat "${OWNERSHIP_FILE}" 2>/dev/null || echo unknown), interval=${WATCHDOG_INTERVAL_SEC}s, keepalive=${KEEPALIVE_INTERVAL_MIN}m, idle=${IDLE_TIMEOUT_MIN}m, max_uptime=${MAX_UPTIME_HOURS}h)."
   local init_now
   init_now="$(date +%s)"

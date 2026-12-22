@@ -36,7 +36,7 @@ import requests
 
 # ---------------------------------------------------------------------------
 # Protocol Constants (verified against google-colab-cli PR #260/#345/#368 and
-# googlecolab/colab-vscode v1 + v2 ColaboratoryApi.ts)
+# Colab Tunnel / Public API client protocol behavior)
 # ---------------------------------------------------------------------------
 
 COLAB_DOMAIN = "https://colab.research.google.com"
