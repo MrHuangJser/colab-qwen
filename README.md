@@ -33,6 +33,7 @@
 
 ## 前置准备
 
+0. **平台要求**：本地控制机需 **macOS / Linux + `bash` + `uv`**（`google-colab-cli` 经 `uv tool install` 安装；脚本依赖 `COLAB_PY` 指向 uv 工具目录中的 Python）。原生 Windows 不受支持（可在 WSL2 内使用）；远端均为 Colab Linux 环境，不受本地平台影响。
 1. **Colab 算力前提**：Google 账号具备可用 Compute Units 余额（足以运行 G4 / A100-80GB / H100），且已在浏览器打开过一次 [Google Colab](https://colab.research.google.com/) 同意服务条款（ToS）。
 2. **安装并登录 `google-colab-cli`**：
    ```bash
@@ -246,7 +247,8 @@ claude
 | 模型与推理 | `VLLM_API_KEY` | `""` | vLLM Bearer API Key（开启公网隧道时强烈建议配置） |
 | 端口与隧道 | `REMOTE_PORT` / `LOCAL_PORT` | `8000` / `8000` | 远端 vLLM 端口与本地 SSH 转发端口 |
 | 端口与隧道 | `SSH_KEY_PATH` | `$HOME/.ssh/id_ed25519` | 本地 SSH 私钥路径（仅支持 `ed25519`/`ecdsa`） |
-| 端口与隧道 | `ENABLE_CLOUDFLARED` | `0`（模板）/ `1`（脚本兜底） | 是否在远端启动 Cloudflare Tunnel；模板默认 `0` 防无鉴权暴露，设为 `1` 时务必配置 `VLLM_API_KEY` |
+| 端口与隧道 | `ENABLE_CLOUDFLARED` | `0`（模板与脚本统一默认） | 是否在远端启动 Cloudflare Tunnel；置 `1` 时必须同时配置非空 `VLLM_API_KEY`，否则本地与远端均拒绝启动公网隧道 |
+| 端口与隧道 | `ALLOW_UNAUTHENTICATED_TUNNEL` | `0` | 仅在已有外部鉴权（如 Cloudflare Access）时置 `1`，显式放行无 `VLLM_API_KEY` 的公网隧道 |
 | 端口与隧道 | `CLOUDFLARE_TUNNEL_TOKEN` | `""` | Cloudflare Zero Trust Named Tunnel 令牌（留空则用临时域名） |
 | 端口与隧道 | `CLOUDFLARE_PUBLIC_URL` | `""` | 固定自定义域名（如 `https://qwen4.example.com`，不含末尾斜杠） |
 | 保活与预算 | `IDLE_TIMEOUT_MIN` | `60` | 连续无推理请求自动停表分钟数（`0` 表示关闭空闲停表） |
@@ -285,3 +287,17 @@ claude
 - **7. Claude Code / Anthropic 客户端报 `404 Not Found`**
   - 原因：`ANTHROPIC_BASE_URL` 末尾多写了 `/v1`（导致实际请求路径变成 `/v1/v1/messages`）。
   - 解决：将 `ANTHROPIC_BASE_URL` 改为 `http://127.0.0.1:8000` 或 `https://qwen4.example.com`（去掉末尾 `/v1`）。
+
+## 使用须知与免责声明
+
+- **适用场景**：本工具面向个人付费 Google Colab（Pro+ / Ultra / 按量 Compute Units）账号的研究与开发用途；不适用于团队共享算力平台或生产环境托管。
+- **合规义务**：使用者必须自行遵守 [Google Colab 服务条款](https://colab.research.google.com/terms/) 与 Colab 付费服务附加条款；因违反条款产生的账号限制、配额清零或封禁后果由使用者自行承担。
+- **已知风险**：Kernel 心跳保活（防止空闲回收）、Cloudflare 公网隧道（将 Colab GPU 上的推理服务暴露为公网 API）以及遗留 `/tun/m/*` 内部接口均非 Google 官方支持的使用方式，存在上游随时变更失效与触发风控的可能，风险自担；建议配置 `COLAB_QUOTA_PROJECT` 走官方 Public API `v1beta` 模式。公网隧道启用前必须设置强随机 `VLLM_API_KEY`，切勿在无鉴权状态下暴露服务。
+- **费用提示**：GPU 会话按 Compute Units 持续计费，请合理设置 `IDLE_TIMEOUT_MIN` 与 `MAX_UPTIME_HOURS` 止损参数，并在离开前确认 `./colabctl.sh down` 已停止实例。
+- **免责声明**：本软件按「现状」提供，不附带任何明示或暗示的担保；本项目为独立社区工具，与 Google 无任何关联，未获 Google 明示或暗示认可。
+- **模型许可**：`Qwen/Qwen4-35B-A3B-FP8` 模型权重不受本仓库许可约束，须遵守 Qwen 官方 Hugging Face 模型卡的许可条款。
+
+## 开源协议与致谢
+
+- 本项目代码以 [MIT-NC（MIT Non-Commercial License）](LICENSE) 开源，**仅限非商业用途**；任何商业使用（含托管商业服务）需事先获得版权持有人书面许可。
+- 致谢：[googlecolab/google-colab-cli](https://github.com/googlecolab/google-colab-cli)（Apache-2.0）——本项目复用其 CLI 与 OAuth 凭据体系；本仓库未包含其源码，`colab_alloc.py` 中对其开放协议常量的交叉验证参考亦遵循 Apache-2.0 署名惯例。
