@@ -1,12 +1,36 @@
-.state/
-.DS_Store
+# Local secrets & runtime configuration
 config.env
+config.env.*
+!config.env.example
 .env
+.env.*
+gcs-sa.json
+rclone.conf
+*.pem
+*.key
+id_ed25519*
+id_ecdsa*
+
+# Runtime state, logs & sockets
+.state/
 *.log
 *.pid
 *.sock
 *.bak
-gcs-sa.json
-rclone.conf
-Colab-Qwen4-win/
+
+# Python / tooling caches
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# OS / editor artifacts & legacy local prototypes
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+Colab-Qwen4-win/

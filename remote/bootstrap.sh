@@ -20,6 +20,7 @@ VLLM_EXTRA_ARGS="${VLLM_EXTRA_ARGS:-}"
 VLLM_API_KEY="${VLLM_API_KEY:-}"
 ENABLE_CLOUDFLARED="${ENABLE_CLOUDFLARED:-1}"
 CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+CLOUDFLARE_PUBLIC_URL="${CLOUDFLARE_PUBLIC_URL:-}"
 CLOUDFLARE_PUBLIC_URL="${CLOUDFLARE_PUBLIC_URL%/}"
 PERSIST_BACKEND="${PERSIST_BACKEND:-gdrive-mount}"
 AUTO_SNAPSHOT_ON_FIRST_RUN="${AUTO_SNAPSHOT_ON_FIRST_RUN:-1}"
@@ -410,7 +411,23 @@ if [[ -n "${VLLM_EXTRA_ARGS}" ]]; then
   CMD+=("${EXTRA_ARR[@]}")
 fi
 
-log "Starting vLLM server: ${CMD[*]}"
+SAFE_CMD=()
+REDACT_NEXT=0
+for arg in "${CMD[@]}"; do
+  if [[ "${REDACT_NEXT}" -eq 1 ]]; then
+    SAFE_CMD+=("<REDACTED>")
+    REDACT_NEXT=0
+  elif [[ "${arg}" == "--api-key" ]]; then
+    SAFE_CMD+=("${arg}")
+    REDACT_NEXT=1
+  elif [[ "${arg}" == --api-key=* ]]; then
+    SAFE_CMD+=("--api-key=<REDACTED>")
+  else
+    SAFE_CMD+=("${arg}")
+  fi
+done
+
+log "Starting vLLM server: ${SAFE_CMD[*]}"
 nohup "${CMD[@]}" >"${LOG_FILE}" 2>&1 </dev/null &
 VLLM_PID=$!
 echo "$VLLM_PID" > "$PID_FILE"
@@ -442,7 +459,7 @@ if [[ "$READY" -ne 1 ]]; then
   exit 1
 fi
 
-# 6. Cloudflare Quick Tunnel (HTTP/2 with automatic reachability verify)
+# 6. Cloudflare Tunnel (Named Tunnel or HTTP/2 Quick Tunnel fallback)
 ensure_cloudflared
 
 # 7. Auto-snapshot in background (venv + SM-specific JIT cache + weights) if anything was newly built/downloaded

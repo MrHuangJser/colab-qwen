@@ -22,9 +22,12 @@ source "${CONFIG_FILE}"
 
 SESSION_NAME="${SESSION_NAME:-qwen4-g4}"
 GPU_FALLBACK_ORDER="${GPU_FALLBACK_ORDER:-G4:std,A100:hm,H100:std}"
-COLAB_REQUEST_TIMEOUT="${COLAB_REQUEST_TIMEOUT:-90}"
-COLAB_ASSIGN_RETRIES="${COLAB_ASSIGN_RETRIES:-1}"
-MAX_WAIT_ATTEMPTS="${MAX_WAIT_ATTEMPTS:-8}"
+COLAB_QUOTA_PROJECT="${COLAB_QUOTA_PROJECT:-}"
+COLAB_REQUEST_TIMEOUT="${COLAB_REQUEST_TIMEOUT:-180}"
+COLAB_ASSIGN_RETRIES="${COLAB_ASSIGN_RETRIES:-0}"
+MAX_WAIT_ATTEMPTS="${MAX_WAIT_ATTEMPTS:-5}"
+MAX_ASSIGN_POSTS="${MAX_ASSIGN_POSTS:-12}"
+REUSE_EXISTING_ASSIGNMENT="${REUSE_EXISTING_ASSIGNMENT:-1}"
 MODEL_ID="${MODEL_ID:-Qwen/Qwen4-35B-A3B-FP8}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen4-35b-a3b}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
@@ -39,6 +42,7 @@ LOCAL_PORT="${LOCAL_PORT:-8000}"
 SSH_KEY_PATH="${SSH_KEY_PATH:-$HOME/.ssh/id_ed25519}"
 ENABLE_CLOUDFLARED="${ENABLE_CLOUDFLARED:-1}"
 CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+CLOUDFLARE_PUBLIC_URL="${CLOUDFLARE_PUBLIC_URL:-}"
 CLOUDFLARE_PUBLIC_URL="${CLOUDFLARE_PUBLIC_URL%/}"
 IDLE_TIMEOUT_MIN="${IDLE_TIMEOUT_MIN:-60}"
 MAX_UPTIME_HOURS="${MAX_UPTIME_HOURS:-8}"
@@ -61,6 +65,7 @@ SSH_MUX_SOCK="${STATE_DIR}/ssh_mux.sock"
 WATCHDOG_PID_FILE="${STATE_DIR}/watchdog.pid"
 WATCHDOG_LOG_FILE="${STATE_DIR}/watchdog.log"
 ENDPOINT_FILE="${STATE_DIR}/endpoint"
+RUNTIME_NAME_FILE="${STATE_DIR}/runtime_name"
 OWNERSHIP_FILE="${STATE_DIR}/ownership"
 STARTED_AT_FILE="${STATE_DIR}/started_at"
 LAST_ACTIVE_FILE="${STATE_DIR}/last_active_at"
@@ -83,6 +88,7 @@ require_prereqs() {
   command -v ssh >/dev/null 2>&1 || die "'ssh' not found."
   command -v curl >/dev/null 2>&1 || die "'curl' not found."
   [[ -x "${COLAB_PY}" ]] || die "colab-cli python not found at ${COLAB_PY}"
+  [[ -f "${ROOT_DIR}/colab_alloc.py" ]] || die "colab_alloc.py not found at ${ROOT_DIR}/colab_alloc.py"
   if [[ ! -f "${SSH_KEY_PATH}" ]]; then
     die "SSH key not found at ${SSH_KEY_PATH}. Run: ssh-keygen -t ed25519 -f ${SSH_KEY_PATH}"
   fi
@@ -100,49 +106,24 @@ PY
 }
 
 # 3-state remote session check: PRESENT | ABSENT | UNKNOWN
-# Redirects stdout inside colab-cli calls so OAuth interactive prompts can NEVER pollute the state token!
+# Delegates to colab_alloc.py so OAuth stdout never pollutes the state token,
+# server-authoritative accelerator/variant/machine_shape are synced, and Public API
+# runtimes are recognized when COLAB_QUOTA_PROJECT is set.
 check_remote_session_state() {
   local expected_ep=""
+  local expected_rt=""
   if [[ -f "${ENDPOINT_FILE}" ]]; then
     expected_ep="$(cat "${ENDPOINT_FILE}" 2>/dev/null || true)"
   fi
+  if [[ -f "${RUNTIME_NAME_FILE}" ]]; then
+    expected_rt="$(cat "${RUNTIME_NAME_FILE}" 2>/dev/null || true)"
+  fi
   local raw
-  raw="$("${COLAB_PY}" - "${SESSION_NAME}" "${expected_ep}" <<'PY' 2>/dev/null || true
-import contextlib, sys
-from colab_cli.common import state
-
-sess_name = sys.argv[1]
-expected_ep = sys.argv[2].strip()
-
-try:
-    with contextlib.redirect_stdout(sys.stderr):
-        assignments = state.client.list_assignments()
-except BaseException:
-    print("STATE=UNKNOWN")
-    sys.exit(0)
-
-local_s = state.store.get(sess_name)
-target_ep = expected_ep or (local_s.endpoint if local_s else "")
-
-if not target_ep:
-    print("STATE=ABSENT")
-    sys.exit(0)
-
-match = next((a for a in assignments if a.endpoint == target_ep), None)
-if match is None:
-    print("STATE=ABSENT")
-    sys.exit(0)
-
-# Refresh local session token/url while preserving kernel_id & session_id
-if local_s is not None and local_s.endpoint == match.endpoint:
-    local_s.token = match.runtime_proxy_info.token
-    local_s.url = match.runtime_proxy_info.url
-    local_s.token_expires_at = match.runtime_proxy_info.expires_at()
-    state.store.add(local_s)
-
-print("STATE=PRESENT")
-PY
-)"
+  raw="$("${COLAB_PY}" "${ROOT_DIR}/colab_alloc.py" check-state \
+    --session-name "${SESSION_NAME}" \
+    --expected-endpoint "${expected_ep}" \
+    --runtime-name "${expected_rt}" \
+    --quota-project "${COLAB_QUOTA_PROJECT}" 2>/dev/null || true)"
   case "${raw}" in
     *"STATE=PRESENT"*) echo "PRESENT" ;;
     *"STATE=ABSENT"*)  echo "ABSENT" ;;
@@ -158,6 +139,7 @@ session_exists_remote() {
 bind_endpoint_state() {
   local ep="$1"
   local ownership="$2"
+  local runtime_name="${3:-}"
   local prev_ep=""
   if [[ -f "${ENDPOINT_FILE}" ]]; then
     prev_ep="$(cat "${ENDPOINT_FILE}" 2>/dev/null || true)"
@@ -167,6 +149,11 @@ bind_endpoint_state() {
   if [[ "${prev_ep}" != "${ep}" ]] || [[ ! -f "${STARTED_AT_FILE}" ]]; then
     echo "${ep}" > "${ENDPOINT_FILE}"
     echo "${ownership}" > "${OWNERSHIP_FILE}"
+    if [[ -n "${runtime_name}" ]]; then
+      echo "${runtime_name}" > "${RUNTIME_NAME_FILE}"
+    else
+      rm -f "${RUNTIME_NAME_FILE}"
+    fi
     echo "${now}" > "${STARTED_AT_FILE}"
     echo "${now}" > "${LAST_ACTIVE_FILE}"
     echo "0" > "${LAST_TOKENS_FILE}"
@@ -177,6 +164,9 @@ bind_endpoint_state() {
     if [[ -n "${ownership}" && ! -f "${OWNERSHIP_FILE}" ]]; then
       echo "${ownership}" > "${OWNERSHIP_FILE}"
     fi
+    if [[ -n "${runtime_name}" ]]; then
+      echo "${runtime_name}" > "${RUNTIME_NAME_FILE}"
+    fi
     [[ -f "${LAST_ACTIVE_FILE}" ]] || echo "${now}" > "${LAST_ACTIVE_FILE}"
     [[ -f "${LAST_TOKENS_FILE}" ]] || echo "0" > "${LAST_TOKENS_FILE}"
     [[ -f "${LAST_KEEPALIVE_FILE}" ]] || echo "0" > "${LAST_KEEPALIVE_FILE}"
@@ -184,7 +174,7 @@ bind_endpoint_state() {
 }
 
 clear_endpoint_state() {
-  rm -f "${ENDPOINT_FILE}" "${OWNERSHIP_FILE}" "${STARTED_AT_FILE}" \
+  rm -f "${ENDPOINT_FILE}" "${RUNTIME_NAME_FILE}" "${OWNERSHIP_FILE}" "${STARTED_AT_FILE}" \
         "${LAST_ACTIVE_FILE}" "${LAST_TOKENS_FILE}" "${LAST_KEEPALIVE_FILE}"
 }
 
@@ -397,27 +387,314 @@ sync_remote_assets() {
   remote_exec_ssh "echo '${b64_tar}' | base64 -d | tar --no-overwrite-dir -xzf - -C /tmp && chmod 1777 /tmp && chmod 600 /tmp/qwen4_remote.env /tmp/gcs-sa.json /tmp/rclone.conf 2>/dev/null || true; chmod 755 /tmp/bootstrap.sh /tmp/snapshot.sh"
 }
 
+is_drive_mounted_remote() {
+  remote_exec_ssh "mountpoint -q /content/drive && timeout 8 ls /content/drive/MyDrive >/dev/null 2>&1" 2>/dev/null
+}
+
+# DriveFS occasionally self-restarts on first boot after fetching feature flags; allow a short settle window.
+wait_drive_mounted_remote() {
+  local tries="${1:-3}"
+  local i
+  for (( i = 1; i <= tries; i++ )); do
+    if is_drive_mounted_remote; then
+      return 0
+    fi
+    (( i < tries )) && sleep 5
+  done
+  return 1
+}
+
+# Pre-flight Drive OAuth propagation state via dryrun=true with a fresh XSRF token.
+# Outputs 4 lines: state (authorized|needs_auth|error), email, uri, detail.
+probe_drive_auth_state() {
+  "${COLAB_PY}" - "${SESSION_NAME}" <<'PY' 2>/dev/null || printf 'error\n\n\nprobe failed\n'
+import contextlib, json, sys, urllib.parse
+from colab_cli.common import state
+from colab_cli.auth import get_credentials
+
+def parse_json_body(text):
+    text = text or ""
+    for cand in (text, text.split("\n", 1)[-1], text.rsplit("\n", 1)[-1]):
+        cand = cand.strip()
+        if not cand:
+            continue
+        try:
+            data = json.loads(cand)
+            if isinstance(data, dict):
+                return data
+        except ValueError:
+            continue
+    return {}
+
+def emit(st, email="", uri="", detail=""):
+    clean = lambda s: (s or "").replace("\r", " ").replace("\n", " ").strip()
+    print(clean(st))
+    print(clean(email))
+    print(clean(uri))
+    print(clean(detail)[:240])
+
+sess_name = sys.argv[1]
+try:
+    s = state.get_session(sess_name)
+    with contextlib.redirect_stdout(sys.stderr):
+        creds = get_credentials(state.client_oauth_config, provider=state.auth_provider)
+    url = f"{state.client.colab_domain}/tun/m/credentials-propagation/{s.endpoint}"
+    params = {
+        "authuser": "0",
+        "authtype": "dfs_ephemeral",
+        "version": "2",
+        "dryrun": "true",
+        "propagate": "true",
+        "record": "false",
+    }
+    r1 = creds.request("GET", url, params=params)
+    d1 = parse_json_body(getattr(r1, "text", ""))
+    st1 = getattr(r1, "status_code", None)
+    token = d1.get("token") if st1 == 200 else None
+    if not token:
+        emit("error", detail=f"GET HTTP {st1}: {d1.get('error') or d1.get('message') or ''}")
+        sys.exit(0)
+    r2 = creds.request(
+        "POST",
+        url,
+        params=params,
+        headers={"x-goog-colab-token": token},
+        files={"file_id": (None, "empty.ipynb")},
+    )
+    d2 = parse_json_body(getattr(r2, "text", ""))
+    st2 = getattr(r2, "status_code", None)
+    if st2 == 200 and d2.get("success"):
+        emit("authorized")
+    elif d2.get("unauthorized_redirect_uri"):
+        uri = d2["unauthorized_redirect_uri"]
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(uri).query)
+        hint = (qs.get("login_hint") or [""])[0]
+        emit("needs_auth", email=hint, uri=uri)
+    else:
+        emit("error", detail=f"POST HTTP {st2}: {d2.get('error') or d2.get('message') or ''}")
+except BaseException as exc:
+    emit("error", detail=str(exc))
+PY
+}
+
+# Commit Drive credentials propagation with a FRESH XSRF token (dryrun=false).
+# Colab's dryrun=true returns success=false until dryrun=false commits the browser consent.
+# Outputs 2 lines: status (ok|failed), detail.
+propagate_drive_credentials() {
+  "${COLAB_PY}" - "${SESSION_NAME}" <<'PY' 2>/dev/null || printf 'failed\npropagate script error\n'
+import contextlib, json, sys
+from colab_cli.common import state
+from colab_cli.auth import get_credentials
+
+def parse_json_body(text):
+    text = text or ""
+    for cand in (text, text.split("\n", 1)[-1], text.rsplit("\n", 1)[-1]):
+        cand = cand.strip()
+        if not cand:
+            continue
+        try:
+            data = json.loads(cand)
+            if isinstance(data, dict):
+                return data
+        except ValueError:
+            continue
+    return {}
+
+def emit(st, detail=""):
+    print(st)
+    print((detail or "").replace("\r", " ").replace("\n", " ").strip()[:240])
+
+sess_name = sys.argv[1]
+try:
+    s = state.get_session(sess_name)
+    with contextlib.redirect_stdout(sys.stderr):
+        creds = get_credentials(state.client_oauth_config, provider=state.auth_provider)
+    url = f"{state.client.colab_domain}/tun/m/credentials-propagation/{s.endpoint}"
+    params = {
+        "authuser": "0",
+        "authtype": "dfs_ephemeral",
+        "version": "2",
+        "dryrun": "false",
+        "propagate": "true",
+        "record": "false",
+    }
+    r1 = creds.request("GET", url, params=params)
+    d1 = parse_json_body(getattr(r1, "text", ""))
+    st1 = getattr(r1, "status_code", None)
+    token = d1.get("token") if st1 == 200 else None
+    if not token:
+        emit("failed", f"GET XSRF HTTP {st1}")
+        sys.exit(0)
+    r2 = creds.request(
+        "POST",
+        url,
+        params=params,
+        headers={"x-goog-colab-token": token},
+        files={"file_id": (None, "empty.ipynb")},
+    )
+    d2 = parse_json_body(getattr(r2, "text", ""))
+    st2 = getattr(r2, "status_code", None)
+    if st2 == 200 and d2.get("success"):
+        emit("ok")
+    else:
+        reason = d2.get("error") or d2.get("message") or ""
+        emit("failed", f"HTTP {st2}" + (f": {reason}" if reason else ""))
+except BaseException as exc:
+    emit("failed", str(exc))
+PY
+}
+
 ensure_drive_mounted() {
   if [[ "${PERSIST_BACKEND}" != "gdrive-mount" ]]; then
     return 0
   fi
-  if remote_exec_ssh "mountpoint -q /content/drive && timeout 8 ls /content/drive/MyDrive >/dev/null 2>&1" 2>/dev/null; then
+  if is_drive_mounted_remote; then
     log "Google Drive mount verified healthy at /content/drive/MyDrive."
     return 0
   fi
+
   log "Mounting Google Drive on Colab session '${SESSION_NAME}' -> /content/drive..."
-  colab drivemount -s "${SESSION_NAME}" || return 1
-  remote_exec_ssh "mountpoint -q /content/drive && timeout 8 ls /content/drive/MyDrive >/dev/null 2>&1"
+
+  local round=0
+  local last_err=""
+  while true; do
+    local probe_out p_state p_email p_uri p_detail
+    probe_out="$(probe_drive_auth_state)"
+    p_state="$(sed -n '1p' <<< "${probe_out}")"
+    p_email="$(sed -n '2p' <<< "${probe_out}")"
+    p_uri="$(sed -n '3p' <<< "${probe_out}")"
+    p_detail="$(sed -n '4p' <<< "${probe_out}")"
+
+    if [[ "${p_state}" == "authorized" ]]; then
+      log "Drive OAuth credentials verified on Colab backend; mounting /content/drive..."
+      colab drivemount -s "${SESSION_NAME}" || true
+      if wait_drive_mounted_remote 4; then
+        log "Google Drive mount verified healthy at /content/drive/MyDrive."
+        return 0
+      fi
+      log "ERROR: Drive credentials were authorized, but /content/drive/MyDrive did not become healthy."
+      return 1
+    fi
+
+    if [[ "${p_state}" != "needs_auth" ]]; then
+      log "WARNING: Drive preflight probe returned (${p_state}: ${p_detail}); falling back to 'colab drivemount'..."
+      colab drivemount -s "${SESSION_NAME}" || true
+      if wait_drive_mounted_remote 4; then
+        log "Google Drive mount verified healthy at /content/drive/MyDrive."
+        return 0
+      fi
+      return 1
+    fi
+
+    if [[ ! -t 0 ]]; then
+      log "ERROR: Google Drive requires interactive authorization for '${p_email:-current account}', but stdin is non-interactive. Run './colabctl.sh takeover' in a terminal or mount Drive in Colab Web UI."
+      return 1
+    fi
+
+    round=$((round + 1))
+    local acct="${p_email}"
+    if [[ -z "${acct}" ]]; then
+      acct="$(colab whoami 2>/dev/null | awk -F': *' '/^Email:/{print $2; exit}' || true)"
+    fi
+    acct="${acct:-the account from 'colab whoami'}"
+
+    if (( round == 1 )); then
+      cat <<EOF
+
+[colabctl] Google Drive 尚未挂载，需要完成一次授权（CLI 账号: ${acct}）。
+  方式 A（推荐，Takeover 场景最稳、绝无 HTTP 400）：
+    在已打开的 Colab 网页端左侧「文件」栏点击「挂载云端硬盘」，
+    或在任意单元格运行:
+      from google.colab import drive; drive.mount('/content/drive')
+    等待网页端显示 Mounted at /content/drive 后，回到这里按 Enter 继续。
+
+  方式 B（命令行 OAuth，多账号浏览器请用无痕窗口）：
+    1. 复制下方链接在【无痕/隐私窗口】打开（或直接输入 o 用默认浏览器打开）；
+    2. 选择账号 ${acct}，并勾选全部 Google Drive 权限后继续；
+    3. 待回调页加载完成后，回到这里按 Enter 继续。
+
+${p_uri}
+
+EOF
+    else
+      cat <<EOF
+
+[colabctl] 凭据下发未成功（${last_err:-未检测到授权}，第 ${round} 次检查）。
+  常见原因：
+    - 默认浏览器已登录多个 Google 账号（主账号 authuser=0 不是 ${acct}），导致 OAuth 回调未绑定到 ${acct}；
+    - 授权页面未勾选 Google Drive 权限复选框（granular consent）；
+    - 在浏览器回调页加载完成前提前按了 Enter。
+  建议改用【方式 A】直接在 Colab 网页端挂载，或复制下方新链接到【无痕窗口】仅登录 ${acct} 完成授权：
+
+${p_uri}
+
+EOF
+    fi
+
+    local reply=""
+    printf "完成后按 Enter 提交验证（输入 o 用默认浏览器打开链接，输入 q 退出）: "
+    if ! read -r reply; then
+      return 1
+    fi
+    case "${reply}" in
+      q|Q|quit|exit)
+        log "Aborted Google Drive mount by user."
+        return 1
+        ;;
+      o|O|open)
+        if command -v open >/dev/null 2>&1; then
+          open "${p_uri}" >/dev/null 2>&1 || true
+        elif command -v xdg-open >/dev/null 2>&1; then
+          xdg-open "${p_uri}" >/dev/null 2>&1 || true
+        fi
+        printf "浏览器已打开。请确保选择账号 %s 并勾选全部 Drive 权限，完成后按 Enter 提交验证（输入 q 退出）: " "${acct}"
+        if ! read -r reply; then
+          return 1
+        fi
+        case "${reply}" in
+          q|Q|quit|exit)
+            log "Aborted Google Drive mount by user."
+            return 1
+            ;;
+        esac
+        ;;
+    esac
+
+    # Fast path 1: user mounted directly in Colab Web UI (Way A)
+    if is_drive_mounted_remote; then
+      log "Detected Google Drive mounted (Web UI) and verified healthy at /content/drive/MyDrive!"
+      return 0
+    fi
+
+    # Fast path 2: commit browser OAuth consent with a FRESH XSRF token (dryrun=false)
+    local prop_out prop_st prop_detail
+    prop_out="$(propagate_drive_credentials)"
+    prop_st="$(sed -n '1p' <<< "${prop_out}")"
+    prop_detail="$(sed -n '2p' <<< "${prop_out}")"
+    if [[ "${prop_st}" == "ok" ]]; then
+      log "Drive credentials propagated to Colab VM! Mounting /content/drive..."
+      colab drivemount -s "${SESSION_NAME}" || true
+      if wait_drive_mounted_remote 4; then
+        log "Google Drive mount verified healthy at /content/drive/MyDrive."
+        return 0
+      fi
+      log "ERROR: Drive credentials propagated, but /content/drive/MyDrive did not become healthy."
+      return 1
+    fi
+    last_err="${prop_detail}"
+  done
 }
 
 allocate_session() {
   local wait_mode="${1:-0}"
+  local force_new="${2:-0}"
   local rstate
   rstate="$(check_remote_session_state)"
   if [[ "${rstate}" == "PRESENT" ]]; then
-    local ep
+    local ep rt_name
     ep="$(get_local_session_endpoint)"
-    bind_endpoint_state "${ep}" "$(cat "${OWNERSHIP_FILE}" 2>/dev/null || echo managed)"
+    rt_name="$(cat "${RUNTIME_NAME_FILE}" 2>/dev/null || true)"
+    bind_endpoint_state "${ep}" "$(cat "${OWNERSHIP_FILE}" 2>/dev/null || echo managed)" "${rt_name}"
     log "Colab session '${SESSION_NAME}' (${ep}) is already active."
     return 0
   fi
@@ -426,80 +703,84 @@ allocate_session() {
     return 1
   fi
 
-  local attempt=1
-  local max_wait_attempts="${MAX_WAIT_ATTEMPTS:-8}"
-  local backoff_sec=60
-  local IFS=','
-  read -r -a candidates <<< "${GPU_FALLBACK_ORDER}"
-  unset IFS
+  local -a alloc_args=(
+    "${ROOT_DIR}/colab_alloc.py" allocate
+    --session-name "${SESSION_NAME}"
+    --fallback-order "${GPU_FALLBACK_ORDER}"
+    --quota-project "${COLAB_QUOTA_PROJECT}"
+    --request-timeout "${COLAB_REQUEST_TIMEOUT}"
+    --assign-retries "${COLAB_ASSIGN_RETRIES}"
+    --max-wait-attempts "${MAX_WAIT_ATTEMPTS}"
+    --max-assign-posts "${MAX_ASSIGN_POSTS}"
+  )
+  if [[ "${wait_mode}" -eq 1 ]]; then
+    alloc_args+=(--wait)
+  fi
+  if [[ "${REUSE_EXISTING_ASSIGNMENT}" == "1" && "${force_new}" -ne 1 ]]; then
+    alloc_args+=(--reuse-existing)
+  else
+    alloc_args+=(--no-reuse-existing)
+  fi
 
-  while true; do
-    for spec in "${candidates[@]}"; do
-      local gpu="${spec%%:*}"
-      local shape="${spec#*:}"
-      [[ "$shape" == "$spec" ]] && shape="std"
-      local label="${gpu}"
-      local alloc_ok=0
-      if [[ "${shape}" == "hm" ]]; then
-        label="${gpu} (High-RAM)"
-        log "Allocating Colab ${label} for '${SESSION_NAME}' (round ${attempt}/${max_wait_attempts})..."
-        if COLAB_CLI_REQUEST_TIMEOUT="${COLAB_REQUEST_TIMEOUT}" \
-           COLAB_CLI_ASSIGN_RETRIES="${COLAB_ASSIGN_RETRIES}" \
-           COLAB_CLI_RETRY_BACKOFF="15" \
-           colab new -s "${SESSION_NAME}" --gpu "${gpu}" --high-mem; then
-          alloc_ok=1
-        fi
-      else
-        log "Allocating Colab ${label} for '${SESSION_NAME}' (round ${attempt}/${max_wait_attempts})..."
-        if COLAB_CLI_REQUEST_TIMEOUT="${COLAB_REQUEST_TIMEOUT}" \
-           COLAB_CLI_ASSIGN_RETRIES="${COLAB_ASSIGN_RETRIES}" \
-           COLAB_CLI_RETRY_BACKOFF="15" \
-           colab new -s "${SESSION_NAME}" --gpu "${gpu}"; then
-          alloc_ok=1
-        fi
-      fi
-      if [[ "${alloc_ok}" -eq 1 ]]; then
-        local new_ep
-        new_ep="$(get_local_session_endpoint)"
-        bind_endpoint_state "${new_ep}" "managed"
-        log "Successfully allocated ${label} (${new_ep})!"
-        return 0
-      fi
-      # Re-check server assignments after 503/timeout in case backend succeeded asynchronously
-      local orphan_ep
-      orphan_ep="$("${COLAB_PY}" - <<'PY' 2>/dev/null || true
-from colab_cli.common import state
+  local alloc_json=""
+  local alloc_rc=0
+  alloc_json="$("${COLAB_PY}" "${alloc_args[@]}")" || alloc_rc=$?
+
+  if [[ "${alloc_rc}" -ne 0 || -z "${alloc_json}" ]]; then
+    return 1
+  fi
+
+  local parsed
+  parsed="$("${COLAB_PY}" - "${alloc_json}" <<'PY' 2>/dev/null || true
+import json, sys
 try:
-    assigns = state.client.list_assignments()
-    if assigns:
-        print(assigns[0].endpoint)
+    d = json.loads(sys.argv[1])
 except Exception:
-    pass
+    sys.exit(1)
+if not d.get("ok"):
+    sys.exit(1)
+clean = lambda v: str(v or "").replace("\r", " ").replace("\n", " ").strip()
+print(clean(d.get("endpoint")))
+print(clean(d.get("runtime_name")))
+print("1" if d.get("reused") else "0")
+print(clean(d.get("accelerator")))
+print(clean(d.get("machine_shape")))
+print(clean(d.get("api_mode")))
 PY
 )"
-      if [[ -n "${orphan_ep}" ]]; then
-        log "Detected server-side assignment '${orphan_ep}' created despite error; attaching cleanly..."
-        cmd_attach "${orphan_ep}" "managed" && return 0
-      fi
-      log "${label} unavailable; trying next candidate in GPU_FALLBACK_ORDER..."
-    done
+  if [[ -z "${parsed}" ]]; then
+    log "ERROR: Failed to parse allocator response."
+    return 1
+  fi
 
-    if [[ "${wait_mode}" -ne 1 ]]; then
-      log "ERROR: All candidates in GPU_FALLBACK_ORDER (${GPU_FALLBACK_ORDER}) unavailable. Tip: connect in Colab Web UI then run './colabctl.sh takeover'."
-      return 1
+  local new_ep new_rt reused_flag acc_name shape_name api_mode
+  new_ep="$(sed -n '1p' <<< "${parsed}")"
+  new_rt="$(sed -n '2p' <<< "${parsed}")"
+  reused_flag="$(sed -n '3p' <<< "${parsed}")"
+  acc_name="$(sed -n '4p' <<< "${parsed}")"
+  shape_name="$(sed -n '5p' <<< "${parsed}")"
+  api_mode="$(sed -n '6p' <<< "${parsed}")"
+
+  if [[ -z "${new_ep}" ]]; then
+    new_ep="$(get_local_session_endpoint)"
+  fi
+
+  local ownership="managed"
+  if [[ "${reused_flag}" == "1" ]]; then
+    local prev_ep=""
+    [[ -f "${ENDPOINT_FILE}" ]] && prev_ep="$(cat "${ENDPOINT_FILE}" 2>/dev/null || true)"
+    if [[ "${prev_ep}" == "${new_ep}" && -f "${OWNERSHIP_FILE}" ]]; then
+      ownership="$(cat "${OWNERSHIP_FILE}" 2>/dev/null || echo attached)"
+    else
+      ownership="attached"
     fi
-    if (( attempt >= max_wait_attempts )); then
-      log "ERROR: Reached max wait rounds (${max_wait_attempts}). Stopping to avoid Colab anti-abuse throttling."
-      return 1
-    fi
-    log "All GPU tiers unavailable; backing off ${backoff_sec}s before round $((attempt + 1))..."
-    sleep "${backoff_sec}"
-    if (( backoff_sec < 300 )); then
-      backoff_sec=$(( backoff_sec * 2 ))
-      (( backoff_sec > 300 )) && backoff_sec=300
-    fi
-    attempt=$((attempt + 1))
-  done
+    bind_endpoint_state "${new_ep}" "${ownership}" "${new_rt}"
+    log "Reused existing ${acc_name}/${shape_name} session (${new_ep}, ownership=${ownership}, mode=${api_mode})!"
+  else
+    bind_endpoint_state "${new_ep}" "managed" "${new_rt}"
+    log "Successfully allocated ${acc_name}/${shape_name} (${new_ep}, mode=${api_mode})!"
+  fi
+  return 0
 }
 
 # Attach an existing server assignment without disturbing running kernels (preserves kernel_id if same endpoint)
@@ -567,10 +848,13 @@ cmd_check() {
   echo "=== 1. Script Syntax & Permissions ==="
   bash -n "${ROOT_DIR}/colabctl.sh" "${ROOT_DIR}/remote/bootstrap.sh" "${ROOT_DIR}/remote/snapshot.sh" && echo "Shell scripts syntax: OK"
   python3 -m py_compile "${ROOT_DIR}/bench.py" && echo "bench.py syntax:      OK"
+  "${COLAB_PY}" -m py_compile "${ROOT_DIR}/colab_alloc.py" && echo "colab_alloc.py syntax: OK"
   echo ""
   echo "=== 2. Active config.env Summary ==="
   echo "SESSION_NAME:         ${SESSION_NAME}"
   echo "GPU_FALLBACK_ORDER:   ${GPU_FALLBACK_ORDER}"
+  echo "ALLOC_API_MODE:       $( [[ -n "${COLAB_QUOTA_PROJECT}" ]] && echo "public-api (quota_project=${COLAB_QUOTA_PROJECT})" || echo "tunnel (/tun/m/assign)" )"
+  echo "ALLOC_LIMITS:         timeout=${COLAB_REQUEST_TIMEOUT}s, retries=${COLAB_ASSIGN_RETRIES}, max_wait=${MAX_WAIT_ATTEMPTS}, max_posts=${MAX_ASSIGN_POSTS}, reuse=${REUSE_EXISTING_ASSIGNMENT}"
   echo "MODEL_ID:             ${MODEL_ID}"
   echo "MAX_MODEL_LEN:        ${MAX_MODEL_LEN}"
   echo "KV_CACHE_DTYPE:       ${KV_CACHE_DTYPE} (indexer: ${INDEXER_KV_DTYPE})"
@@ -641,10 +925,12 @@ cmd_takeover() {
 cmd_up() {
   require_prereqs
   local wait_mode=0
+  local force_new=0
   local enable_watchdog=1
   for arg in "$@"; do
     case "$arg" in
       --wait) wait_mode=1 ;;
+      --force-new) force_new=1 ;;
       --no-watchdog) enable_watchdog=0 ;;
       *) die "Unknown option for up: ${arg}" ;;
     esac
@@ -653,9 +939,10 @@ cmd_up() {
   local rstate
   rstate="$(check_remote_session_state)"
   if [[ "${rstate}" == "PRESENT" ]] && local_health_ok; then
-    local ep
+    local ep rt_name
     ep="$(get_local_session_endpoint)"
-    bind_endpoint_state "${ep}" "$(cat "${OWNERSHIP_FILE}" 2>/dev/null || echo managed)"
+    rt_name="$(cat "${RUNTIME_NAME_FILE}" 2>/dev/null || true)"
+    bind_endpoint_state "${ep}" "$(cat "${OWNERSHIP_FILE}" 2>/dev/null || echo managed)" "${rt_name}"
     log "Session '${SESSION_NAME}' (${ep}) and local endpoint http://127.0.0.1:${LOCAL_PORT}/v1 are already READY."
     if [[ "${enable_watchdog}" -eq 1 ]]; then
       cmd_watchdog_start
@@ -664,7 +951,7 @@ cmd_up() {
     return 0
   fi
 
-  allocate_session "${wait_mode}" || die "Could not allocate Colab session."
+  allocate_session "${wait_mode}" "${force_new}" || die "Could not allocate Colab session."
   ensure_drive_mounted || die "Failed to mount Google Drive."
   sync_remote_assets || die "Failed to upload bootstrap bundle."
 
@@ -685,11 +972,21 @@ cmd_up() {
 cmd_down() {
   cmd_watchdog_stop
   stop_tunnel
-  local rstate
+  local rstate rt_name ep
   rstate="$(check_remote_session_state)"
-  if [[ "${rstate}" == "PRESENT" ]]; then
+  rt_name="$(cat "${RUNTIME_NAME_FILE}" 2>/dev/null || true)"
+  ep="$(cat "${ENDPOINT_FILE}" 2>/dev/null || true)"
+  if [[ "${rstate}" == "PRESENT" ]] || [[ -n "${COLAB_QUOTA_PROJECT}" && ( -n "${rt_name}" || "${ep}" == r-* ) ]]; then
     log "Stopping Colab session '${SESSION_NAME}'..."
-    colab stop -s "${SESSION_NAME}" || true
+    if [[ -n "${COLAB_QUOTA_PROJECT}" && ( -n "${rt_name}" || "${ep}" == r-* ) ]]; then
+      "${COLAB_PY}" "${ROOT_DIR}/colab_alloc.py" delete \
+        --session-name "${SESSION_NAME}" \
+        --endpoint "${ep}" \
+        --runtime-name "${rt_name}" \
+        --quota-project "${COLAB_QUOTA_PROJECT}" >/dev/null || colab stop -s "${SESSION_NAME}" || true
+    else
+      colab stop -s "${SESSION_NAME}" || true
+    fi
   else
     log "No active bound Colab session named '${SESSION_NAME}' (state=${rstate})."
   fi
@@ -1025,20 +1322,20 @@ usage() {
 Usage: ./colabctl.sh <command> [options]
 
 Commands:
-  takeover [endpoint] [--no-watchdog]  【推荐】一键接管已在浏览器连好的 G4/A100，从 Drive 恢复并启动保活（绝不调 colab new）
-  up [--wait] [--no-watchdog]          通过 CLI 按 GPU_FALLBACK_ORDER 分配、挂载 Drive、启动 Qwen4 并打通本地/公网端口
-  attach [endpoint]                    仅绑定浏览器已有会话到本地别名（不中断现有内核、保留已有 kernel_id）
-  check                                只读体检本地脚本、配置、SSH 密钥、端口及 Colab 余额/会话状态
-  down                                 一键关闭隧道、守护并停止 Colab 实例（立刻停表止损）
-  status                               查看 Colab 余额/扣费率、保活心跳、本地隧道、GPU 显存及模型健康状态
-  url                                  快速打印本地与 Cloudflare 公网 OpenAI / Anthropic 接入地址
-  logs [N]                             查看远端 vLLM 最近 N 行日志（默认 80）
-  recover                              断线自动自愈（三态检测 + 隧道重连 + vLLM 重启）
-  snapshot                             将当前环境（vllm venv + SM 专属 JIT 缓存）与权重同步到 Google Drive / GCS
-  bench                                对本地 http://127.0.0.1:${LOCAL_PORT}/v1 进行流式速度与 TTFT 实测
-  watchdog-start                       启动后台守护（10m Kernel 保活 + 隧道自愈 + 空闲自动关机 + 8h 预算上限）
-  watchdog-stop                        停止后台守护
-  ssh                                  进入远端 Colab 交互式 Shell
+  takeover [endpoint] [--no-watchdog]        【推荐】一键接管已在浏览器连好的 G4/A100，从 Drive 恢复并启动保活（绝不调 colab new）
+  up [--wait] [--force-new] [--no-watchdog]  按 GPU_FALLBACK_ORDER 稳健分配（预检/复用/Public API）、挂载 Drive、启动 Qwen4 并打通端口
+  attach [endpoint]                          仅绑定浏览器已有会话到本地别名（不中断现有内核、保留已有 kernel_id）
+  check                                      只读体检本地脚本、配置、SSH 密钥、端口及 Colab 余额/会话状态
+  down                                       一键关闭隧道、守护并停止 Colab 实例（立刻停表止损）
+  status                                     查看 Colab 余额/扣费率、保活心跳、本地隧道、GPU 显存及模型健康状态
+  url                                        快速打印本地与 Cloudflare 公网 OpenAI / Anthropic 接入地址
+  logs [N]                                   查看远端 vLLM 最近 N 行日志（默认 80）
+  recover                                    断线自动自愈（三态检测 + 隧道重连 + vLLM 重启）
+  snapshot                                   将当前环境（vllm venv + SM 专属 JIT 缓存）与权重同步到 Google Drive / GCS
+  bench                                      对本地 http://127.0.0.1:${LOCAL_PORT}/v1 进行流式速度与 TTFT 实测
+  watchdog-start                             启动后台守护（10m Kernel 保活 + 隧道自愈 + 空闲自动关机 + 8h 预算上限）
+  watchdog-stop                              停止后台守护
+  ssh                                        进入远端 Colab 交互式 Shell
 EOF
 }
 
